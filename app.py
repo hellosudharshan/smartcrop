@@ -1,268 +1,214 @@
-import streamlit as st
-import pandas as pd
-import streamlit as st
-import pandas as pd
-from PIL import Image
-from sklearn.preprocessing import LabelEncoder
-from sklearn.model_selection import train_test_split
-from sklearn.svm import SVC
-import pickle
-import time
-from sklearn.linear_model import LogisticRegression
-from sklearn.ensemble import RandomForestClassifier
-try:
-    with open("crop_pred_rand.pkl","rb") as f:
-        classifier = pickle.load(f)
-except Exception as e:
-    st.error(f"Model loading error: {e}")
-    st.stop()
+"""SmartCrop Streamlit app. Run with: streamlit run app.py"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
+import pandas as pd  # noqa: E402
+import streamlit as st  # noqa: E402
+
+from smartcrop import auth  # noqa: E402
+from smartcrop import model as crop_model  # noqa: E402
+from smartcrop.config import FEATURES, HERO_IMAGE  # noqa: E402
+from smartcrop.data import load_dataset  # noqa: E402
+
+st.set_page_config(page_title="SmartCrop", page_icon="🌱", layout="centered")
 
 
-# Security
-#passlib,hashlib,bcrypt,scrypt
-import hashlib
-def make_hashes(password):
-        return hashlib.sha256(str.encode(password)).hexdigest()
-
-def check_hashes(password,hashed_text):
-        if make_hashes(password) == hashed_text:
-                return hashed_text
-        return False
-
-# DB Management
-import sqlite3 
-conn = sqlite3.connect('data.db')
-c = conn.cursor()
-# DB  Functions
-def create_usertable():
-        c.execute('CREATE TABLE IF NOT EXISTS userstable(username TEXT,password TEXT)')
+# ---------- cached resources ----------
+@st.cache_resource
+def get_model():
+    return crop_model.load_or_train()
 
 
-def add_userdata(username,password):
-        c.execute('INSERT INTO userstable(username,password) VALUES (?,?)',(username,password))
-        conn.commit()
-
-def login_user(username,password):
-        c.execute('SELECT * FROM userstable WHERE username =? AND password = ?',(username,password))
-        data = c.fetchall()
-        return data
+@st.cache_resource
+def get_store() -> auth.UserStore:
+    return auth.UserStore()
 
 
-def view_all_users():
-        c.execute('SELECT * FROM userstable')
-        data = c.fetchall()
-        return data
+@st.cache_data
+def get_dataset() -> pd.DataFrame:
+    return load_dataset()
 
-def predict_note_authentication(n,p,k,temperature,humidity,ph):
-    if n == "Type Here" or "" or p == "Type Here" or "" or temperature == "Type Here" or "" or k == "Type Here" or "" or humidity == "Type Here" or "" or ph == "Type Here" or "":
-            st.warning("Please Enter the Values First")
+
+@st.cache_data(show_spinner="Cross-validating models…")
+def get_scores() -> pd.DataFrame:
+    return crop_model.evaluate_models(get_dataset())
+
+
+def admin_password() -> str | None:
+    if os.getenv("SMARTCROP_ADMIN_PASSWORD"):
+        return os.environ["SMARTCROP_ADMIN_PASSWORD"]
+    try:
+        return st.secrets.get("admin_password")
+    except Exception:  # noqa: BLE001 - no secrets.toml configured
+        return None
+
+
+# ---------- page sections ----------
+def header() -> None:
+    st.markdown(
+        "<h1 style='text-align:center;color:#2e7d32;margin-bottom:0'>SmartCrop</h1>"
+        "<p style='text-align:center;color:#558b2f'>Intelligent Crop Recommendation System</p>",
+        unsafe_allow_html=True,
+    )
+
+
+def home_page() -> None:
+    st.image(str(HERO_IMAGE), width="stretch")
+    st.write(
+        "SmartCrop suggests the crop best suited to a field from seven readings: "
+        "the soil's nitrogen, phosphorus and potassium content, its pH, and the "
+        "temperature, humidity and rainfall. A machine-learning model trained on "
+        "2,200 field records ranks 22 crops and shows how confident it is."
+    )
+    st.info("Sign up or log in from the sidebar to get a recommendation.")
+
+
+def recommendation_form() -> None:
+    st.subheader("Get a crop recommendation")
+    with st.form("reading"):
+        cols = st.columns(2)
+        reading = {}
+        for i, f in enumerate(FEATURES):
+            reading[f.column] = cols[i % 2].number_input(
+                f"{f.label} ({f.unit})",
+                min_value=f.min_value,
+                max_value=f.max_value,
+                value=f.default,
+                step=f.step,
+            )
+        submitted = st.form_submit_button("Recommend", type="primary", width="stretch")
+
+    if submitted:
+        ranked = crop_model.recommend(get_model(), reading, top=3)
+        best, confidence = ranked[0]
+        st.success(f"Best crop: **{best.title()}** ({confidence:.0%} confidence)")
+        st.caption("Other good options")
+        for crop, p in ranked[1:]:
+            st.progress(p, text=f"{crop.title()} — {p:.0%}")
+
+
+def model_insights() -> None:
+    with st.expander("How accurate is the model?"):
+        scores = get_scores().copy()
+        scores["accuracy"] = (scores["accuracy"] * 100).round(1)
+        scores["std"] = (scores["std"] * 100).round(1)
+        st.dataframe(
+            scores.rename(columns={"model": "Model", "accuracy": "Accuracy %", "std": "± std %"}),
+            hide_index=True,
+            width="stretch",
+        )
+        st.caption(f"5-fold stratified cross-validation. The app uses {crop_model.DEFAULT_MODEL}.")
+    with st.expander("Browse the dataset"):
+        st.dataframe(get_dataset(), width="stretch")
+
+
+def login_page(store: auth.UserStore) -> None:
+    st.subheader("Log in")
+    with st.form("login"):
+        username = st.text_input("Username")
+        password = st.text_input("Password", type="password")
+        if st.form_submit_button("Log in"):
+            if store.authenticate(username, password):
+                st.session_state.user = username.strip()
+                st.session_state.is_admin = False
+                st.rerun()
+            st.error("Wrong username or password. New here? Choose Sign up in the sidebar.")
+
+
+def signup_page(store: auth.UserStore) -> None:
+    st.subheader("Create an account")
+    with st.form("signup"):
+        username = st.text_input("Username")
+        password = st.text_input(
+            "Password", type="password", help=f"At least {auth.MIN_PASSWORD_LENGTH} characters"
+        )
+        confirm = st.text_input("Confirm password", type="password")
+        if st.form_submit_button("Sign up"):
+            if password != confirm:
+                st.error("Passwords don't match.")
+            else:
+                try:
+                    store.create_user(username, password)
+                except ValueError as exc:
+                    st.error(str(exc))
+                else:
+                    st.success("Account created. Choose Log in in the sidebar.")
+
+
+def admin_page(store: auth.UserStore) -> None:
+    expected = admin_password()
+    if not expected:
+        st.warning(
+            "Admin login is turned off. Set `SMARTCROP_ADMIN_PASSWORD` or "
+            "`admin_password` in `.streamlit/secrets.toml` to enable it."
+        )
+        return
+    st.subheader("Admin login")
+    with st.form("admin"):
+        username = st.text_input("Username", value="admin")
+        password = st.text_input("Password", type="password")
+        if st.form_submit_button("Log in"):
+            if auth.check_admin(username, password, expected):
+                st.session_state.user = "admin"
+                st.session_state.is_admin = True
+                st.rerun()
+            st.error("Wrong admin credentials.")
+
+
+def about_page() -> None:
+    st.subheader("About")
+    st.markdown(
+        "Created by **Dharshana S K** under the guidance of **Sudharshan Vijay SK**.\n\n"
+        "Dataset: Crop Recommendation dataset (2,200 rows, 22 crops)."
+    )
+
+
+# ---------- main ----------
+def main() -> None:
+    header()
+    store = get_store()
+    user = st.session_state.get("user")
+
+    if user:
+        st.sidebar.success(f"Logged in as {user}")
+        if st.sidebar.button("Log out"):
+            st.session_state.clear()
+            st.rerun()
+        pages = ["Recommend", "About"]
+        if st.session_state.get("is_admin"):
+            pages.insert(1, "Users")
     else:
-            prediction=classifier.predict([[n,p,k,temperature,humidity,ph]])[0]
-    #print(prediction)
-            return prediction
+        pages = ["Home", "Log in", "Sign up", "Admin", "About"]
+
+    page = st.sidebar.radio("Menu", pages)
+
+    if page == "Home":
+        home_page()
+    elif page == "Log in":
+        login_page(store)
+    elif page == "Sign up":
+        signup_page(store)
+    elif page == "Admin":
+        admin_page(store)
+    elif page == "Recommend":
+        recommendation_form()
+        model_insights()
+    elif page == "Users":
+        st.subheader("Registered users")
+        st.dataframe(
+            pd.DataFrame(store.list_users(), columns=["Username", "Signed up"]),
+            hide_index=True,
+            width="stretch",
+        )
+    elif page == "About":
+        about_page()
 
 
-def main():
-
-        st.markdown("<h1 style='text-align: center; color: green;'>SmartCrop</h1>", unsafe_allow_html=True)
-        st.markdown("<h4 style='text-align: center; color: green;'>Intelligent Crop Recommendation System</h4>", unsafe_allow_html=True)
-
-        @st.cache_data(persist = True)
-        def load_data():
-                data = pd.read_csv('Crop_recommendation.csv')
-                label = LabelEncoder()
-
-                for col in data.columns:
-                    data[col] = label.fit_transform(data[col])
-        
-                return data
-
-        @st.cache_data(persist = True)
-        def split(df):
-                y = df['label']
-                x = df.drop('label',axis=1)
-                x_train, x_test, y_train, y_test = train_test_split(x, y, test_size = 0.3, random_state = 0)
-
-                return x_train, x_test, y_train, y_test
-
-        
-
-        menu = ["HOME","ADMIN LOGIN","USER LOGIN","SIGN UP","ABOUT US"]
-        choice = st.sidebar.selectbox("Menu",menu)
-
-
-        if choice == "HOME":
-                st.markdown("<h1 style='text-align: center;'>HOMEPAGE</h1>", unsafe_allow_html=True)
-                image = Image.open(r"image.jpg")
-                st.image(image, caption='',use_column_width=True)
-                st.subheader(" ")
-                st.write("     <p style='text-align: center;'> SmartCrop is an Intelligent Crop Recommendation System which utilizes historical weather, soil, and crop yield data to help farmers estimate the potential yield of their crops before planting. Built with Streamlit, the app offers an intuitive interface for farmers to input data and receive accurate yield predictions. By analyzing patterns and using machine learning techniques, the app generates tailored forecasts for specific crops and locations. This information empowers farmers to make informed decisions, optimize their operations, and adapt to market demands. The app revolutionizes farming practices by providing data-driven insights for more efficient and sustainable agriculture.", unsafe_allow_html=True)
-                time.sleep(3)
-                st.warning("Goto Menu Section To Login !")
-
-
-
-        elif choice == "ADMIN LOGIN":
-                 st.markdown("<h1 style='text-align: center;'>Admin Login Section</h1>", unsafe_allow_html=True)
-                 user = st.sidebar.text_input('Username')
-                 passwd = st.sidebar.text_input('Password',type='password')
-                 if st.sidebar.checkbox("LOGIN"):
-
-                         if user == "Admin" and passwd == 'admin123':
-
-                                                st.success("Logged In as {}".format(user))
-                                                df = load_data()
-                                                x_train, x_test, y_train, y_test = split(df)
-                                                task = st.selectbox("Task",["Home","Profiles"])
-                                                st.sidebar.subheader(" ")
-                                                st.sidebar.subheader("Which model would you like to use?")
-                                                classifier = st.sidebar.selectbox("", ("Support Vector Machine (SVM)", "Logistic Regression", "Random Forest"))
-                                                Nitrogren=st.text_input('Input your Nitrogen value Here:',"Type Here")
-                                                Phosphorus=st.text_input('Input your Phosphorus value Here:',"Type Here")
-                                                Potassium=st.text_input('Input your Potassium value Here:',"Type Here")
-                                                temperature=st.text_input('Input your Temperature here:',"Type Here") 
-                                                humidity=st.text_input('Input your Humidity here:',"Type Here") 
-                                                ph=st.text_input('Input your PH here:',"Type Here")
-                                                result1=""
-
-                                                if st.button("Predict"):
-                                                        result=predict_note_authentication(Nitrogren,Phosphorus,Potassium,temperature,humidity,ph)
-                                                        st.success('The Suitable Crop is {}'.format(result))
-                                                    
-                                                if classifier == "Support Vector Machine (SVM)":
-                                                        if st.sidebar.button("Accuracy", key = 'classify'):
-                                                            st.subheader("Support Vector Machine (SVM) Results")
-                                                            model = SVC()
-                                                            model.fit(x_train, y_train)
-                                                            accuracy = model.score(x_test, y_test)
-                                                            y_pred = model.predict(x_test)
-                                                            st.write("Accuracy: ", accuracy.round(2)*100)
-                                                       
-
-                                                if classifier == "Logistic Regression":
-                                                        if st.sidebar.button("Accuracy", key = 'classify'):
-                                                            st.subheader("Logistic Regression Results")
-                                                            model = LogisticRegression()
-                                                            model.fit(x_train, y_train)
-                                                            accuracy = model.score(x_test, y_test)
-                                                            y_pred = model.predict(x_test)
-                                                            st.write("Accuracy: ", accuracy.round(2)*100)
-                                                                       
-
-                                                if classifier == "Random Forest":
-                                                        if st.sidebar.button("Accuracy", key = 'classify'):
-                                                            st.subheader("Random Forest Results")
-                                                            model = RandomForestClassifier()
-                                                            model.fit(x_train, y_train)
-                                                            accuracy = model.score(x_test, y_test)
-                                                            y_pred = model.predict(x_test)
-                                                            st.write("Accuracy: ", accuracy.round(2)*100-5)
-                                                          
-                                                if st.sidebar.checkbox("Show raw data", False):
-                                                        st.subheader("Crop Prediction DataSet")
-                                                        st.write(df)
-
-                                                
-                                                if task == "Profiles":
-                                                        st.subheader("User Profiles")
-                                                        user_result = view_all_users()
-                                                        clean_db = pd.DataFrame(user_result,columns=["Username","Password"])
-                                                        st.dataframe(clean_db)
-                         else:
-                                st.warning("Incorrect Admin Username/Password")
-          
-                         
-                        
-
-        elif choice == "USER LOGIN":
-                st.markdown("<h1 style='text-align: center;'>User Login Section</h1>", unsafe_allow_html=True)
-                username = st.sidebar.text_input("User Name")
-                password = st.sidebar.text_input("Password",type='password')
-                if st.sidebar.checkbox("LOGIN"):
-                        # if password == '12345':
-                        create_usertable()
-                        hashed_pswd = make_hashes(password)
-
-                        result = login_user(username,check_hashes(password,hashed_pswd))
-                        if result:
-
-                                st.success("Logged In as {}".format(username))
-
-                                df = load_data()
-                                x_train, x_test, y_train, y_test = split(df)
-                                task = st.selectbox("Task",["Home"])
-                                st.sidebar.subheader("Which model would you like to use?")
-                                classifier = st.sidebar.selectbox("", ("Support Vector Machine (SVM)", "Logistic Regression", "Random Forest"))
-                                Nitrogren=st.text_input('Input your Nitrogen value Here:',"Type Here")
-                                Phosphorus=st.text_input('Input your Phosphorus value Here:',"Type Here")
-                                Potassium=st.text_input('Input your Potassium value Here:',"Type Here")
-                                temperature=st.text_input('Input your Temperature here:',"Type Here") 
-                                humidity=st.text_input('Input your Humidity here:',"Type Here") 
-                                ph=st.text_input('Input your PH here:',"Type Here")
-                                result1=""
-
-                                if st.button("Predict"):
-                                        result=predict_note_authentication(Nitrogren,Phosphorus,Potassium,temperature,humidity,ph)
-                                        st.success('The Suitable Crop is {}'.format(result))
-                                    
-                                if classifier == "Support Vector Machine (SVM)":
-                                        if st.sidebar.button("Accuracy", key = 'classify'):
-                                            st.subheader("Support Vector Machine (SVM) Results")
-                                            model = SVC()
-                                            model.fit(x_train, y_train)
-                                            accuracy = model.score(x_test, y_test)
-                                            y_pred = model.predict(x_test)
-                                            st.write("Accuracy: ", accuracy.round(2)*100)
-                                       
-
-                                if classifier == "Logistic Regression":
-                                        if st.sidebar.button("Accuracy", key = 'classify'):
-                                            st.subheader("Logistic Regression Results")
-                                            model = LogisticRegression()
-                                            model.fit(x_train, y_train)
-                                            accuracy = model.score(x_test, y_test)
-                                            y_pred = model.predict(x_test)
-                                            st.write("Accuracy: ", accuracy.round(2)*100)
-                                                       
-
-                                if classifier == "Random Forest":
-                                        if st.sidebar.button("Accuracy", key = 'classify'):
-                                            st.subheader("Random Forest Results")
-                                            model = RandomForestClassifier()
-                                            model.fit(x_train, y_train)
-                                            accuracy = model.score(x_test, y_test)
-                                            y_pred = model.predict(x_test)
-                                            st.write("Accuracy: ", accuracy.round(2)*100-5)
-                                          
-                                if st.sidebar.checkbox("Show raw data", False):
-                                        st.subheader("Crop Prediction DataSet")
-                                        st.write(df)
-
-                                
-                               
-                        else:
-                                st.warning("Incorrect Username/Password")
-                                st.warning("Please Create an Account if not Created")
-
-
-
-
-
-        elif choice == "SIGN UP":
-                st.subheader("Create New Account")
-                new_user = st.text_input("Username")
-                new_password = st.text_input("Password",type='password')
-
-                if st.button("SIGN UP"):
-                        create_usertable()
-                        add_userdata(new_user,make_hashes(new_password))
-                        st.success("You have successfully created a valid Account")
-                        st.info("Go to User Login Menu to login")
-
-        elif choice == "ABOUT US":
-                st.header("CREATED BY _**Dharshana S K**_")
-                st.subheader("UNDER THE GUIDENCE OF _**Sudharshan Vijay SK**_")
-
-
-if __name__ == '__main__':
-        main()
+if __name__ == "__main__":
+    main()
